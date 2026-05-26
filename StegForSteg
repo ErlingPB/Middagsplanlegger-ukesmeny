@@ -1,0 +1,501 @@
+# Menyplanlegger på AWS — POC-guide
+
+Steg-for-steg guide for å bygge en serverless ukesmenyplanlegger. Skrevet for deg som kan Power Platform og SQL, men er ny på AWS.
+
+---
+
+## Innhold
+
+- [Oversikt](#oversikt)
+- [Fase 0: Konto-grunnmur](#fase-0-konto-grunnmur) ← starter her
+- [Fase 1: Datamodell og første middager (DynamoDB)](#fase-1-datamodell-og-første-middager-dynamodb)
+- [Fase 2: Første Lambda — `generer-forslag`](#fase-2-første-lambda--generer-forslag)
+- [Fase 3: API Gateway (neste runde)](#fase-3-api-gateway-neste-runde)
+- [Fase 4: Webapp på S3 (neste runde)](#fase-4-webapp-på-s3-neste-runde)
+- [Fase 5: Velg/roter + handleliste med Bedrock (neste runde)](#fase-5-velgroter--handleliste-med-bedrock-neste-runde)
+- [Fase 6: Scheduler + Email (neste runde)](#fase-6-scheduler--email-neste-runde)
+- [Fase 7: Agentisk websøk + Oda-eksport (neste runde)](#fase-7-agentisk-websøk--oda-eksport-neste-runde)
+- [Generelle tips og fallgruver](#generelle-tips-og-fallgruver)
+
+---
+
+## Oversikt
+
+### Hva vi bygger
+
+Et serverless system på AWS som hver søndag morgen sender deg et menyforslag, lar deg velge/rotere middager via en webapp på mobilen, og genererer en aggregert handleliste.
+
+### AWS-tjenester vi bruker
+
+| Tjeneste | Hva den gjør | Power Platform-analogi |
+|----------|--------------|------------------------|
+| **IAM** | Brukere, roller og tillatelser | Microsoft Entra ID |
+| **DynamoDB** | NoSQL-database | Dataverse (men enklere) |
+| **Lambda** | Kode som kjøres på trigger | Power Automate-flow-handlinger |
+| **API Gateway** | HTTP-endepunkter foran Lambda | "When HTTP request is received" |
+| **EventBridge** | Cron-jobber og event-routing | "Recurrence" trigger |
+| **SES** | Email-utsending | Outlook connector |
+| **S3** | Filer (her: statisk webapp) | OneDrive/SharePoint dokumentbibliotek |
+| **Bedrock** | LLM-API i AWS | AI Builder + Copilot Studio |
+| **CloudWatch** | Logger og overvåkning | Run history i Power Automate |
+
+### Kostnadsbudsjett
+
+| Tjeneste | Forventet månedlig POC-kostnad |
+|----------|--------------------------------|
+| DynamoDB on-demand | ~$0 (free tier 25GB + lavt volum) |
+| Lambda | $0 (1M gratis kall/mnd) |
+| API Gateway | $0 første år (1M gratis kall/mnd) |
+| EventBridge | $0 (gratis for standard regler) |
+| S3 | $0 (5GB gratis første år) |
+| SES | $0 (62k gratis emails sendt fra Lambda) |
+| Bedrock (Claude Haiku) | ~$0.50-1.50 |
+| **Sum** | **< $2/mnd** |
+
+**Hard regel for POC:** Sett opp et budsjett-alarm på $5/mnd (vi gjør dette i Fase 0). Da får du varsel hvis noe spinner ut av kontroll.
+
+---
+
+## Fase 0: Konto-grunnmur
+
+**Mål:** Trygg konto, riktig region, kostnadskontroll på plass, CLI klart.
+
+### 0.1 Aktiver MFA på root-bruker
+
+Root er kontoen du opprettet med email + passord. Bruk den **kun** for konto-administrasjon.
+
+1. Logg inn på <https://console.aws.amazon.com> som root.
+2. Øverst til høyre → ditt navn → **Security credentials**.
+3. Under **Multi-factor authentication** → **Assign MFA device**.
+4. Bruk authenticator-app (Microsoft Authenticator funker).
+5. Lagre recovery-kodene et sikkert sted.
+
+### 0.2 Velg region
+
+Region = fysisk datasenter. Velg én og hold deg til den, ellers blir det rotete.
+
+**Anbefaling:** `eu-central-1` (Frankfurt) — moden, full Bedrock-støtte med Claude-modeller, lav latens fra Norge.
+
+Bytt region øverst til høyre i konsollen før du gjør noe annet.
+
+> **Hvorfor ikke eu-north-1 (Stockholm)?** Stockholm er nærmere geografisk, men Bedrock-modell-tilgjengelighet har historisk vært bedre i Frankfurt. Verifiser i Bedrock-konsollen → Model access om de modellene du vil bruke er tilgjengelige.
+
+### 0.3 Opprett IAM-bruker for daglig bruk
+
+Aldri jobb som root.
+
+1. Søk **IAM** i konsollen → **Users** → **Create user**.
+2. Brukernavn: `erling-dev`.
+3. Hak av **Provide user access to the AWS Management Console**.
+4. Velg **I want to create an IAM user**.
+5. Sett passord, kryss av for å bytte ved første pålogging.
+6. Neste: **Attach policies directly** → for nå velg `AdministratorAccess`.
+   - *Senere kan vi stramme inn til minste privilegium, men for POC-læring holder dette.*
+7. Lag bruker, lagre konsoll-URL og passord.
+8. Logg ut av root, logg inn som `erling-dev`.
+9. Aktiver MFA også på denne brukeren (samme prosedyre som over).
+
+### 0.4 Opprett access keys for CLI
+
+1. IAM → Users → `erling-dev` → fanen **Security credentials**.
+2. Under **Access keys** → **Create access key**.
+3. Use case: **Command Line Interface (CLI)**.
+4. Lagre `AccessKeyId` og `SecretAccessKey` — du ser secret kun denne ene gangen.
+
+### 0.5 Installer AWS CLI
+
+På Mac (du har MacBook Pro Early 2015 med Monterey):
+
+```bash
+# Installer via Homebrew
+brew install awscli
+
+# Verifiser
+aws --version
+```
+
+Konfigurer:
+
+```bash
+aws configure
+# AWS Access Key ID: <fra 0.4>
+# AWS Secret Access Key: <fra 0.4>
+# Default region name: eu-central-1
+# Default output format: json
+```
+
+Test:
+
+```bash
+aws sts get-caller-identity
+# Skal returnere noe som: {"UserId": "...", "Account": "...", "Arn": "..."}
+```
+
+### 0.6 Sett opp kostnadsalarm
+
+1. Søk **Billing** i konsollen → **Budgets** (i venstre meny).
+2. **Create budget** → **Use a template** → **Monthly cost budget**.
+3. Beløp: **5 USD**.
+4. Email for alarmer: din email.
+5. Lagre.
+
+Nå får du varsel om POC-en plutselig koster mer enn forventet.
+
+### 0.7 Aktiver Bedrock-modeller
+
+Bedrock krever at du eksplisitt søker tilgang til hver modell. Gratis å aktivere, du betaler kun per token.
+
+1. Søk **Bedrock** i konsollen (sjekk at du er i eu-central-1).
+2. Venstre meny → **Model access** → **Manage model access** eller **Modify model access**.
+3. Hak av:
+   - `Claude 3.5 Haiku` (rask + billig, vår workhorse)
+   - `Claude 3.5 Sonnet` (kraftigere, til komplekse oppgaver)
+4. Submit. Tilgang er som regel umiddelbar for Anthropic-modeller.
+
+> **Tips:** Bruk Haiku for det meste under POC. Bytt opp til Sonnet bare hvis du faktisk merker kvalitetsproblem. Du sparer 10x på tokens.
+
+### 0.8 Sjekkliste før neste fase
+
+- [ ] MFA aktivert på root
+- [ ] MFA aktivert på `erling-dev`
+- [ ] AWS CLI fungerer (`aws sts get-caller-identity`)
+- [ ] Region satt til `eu-central-1`
+- [ ] Budsjettalarm på $5/mnd
+- [ ] Bedrock-modeller aktivert
+
+---
+
+## Fase 1: Datamodell og første middager (DynamoDB)
+
+**Mål:** En tabell med dine middager + en tabell for ukesmenyer/sesjoner.
+
+### 1.1 DynamoDB-konsept i 30 sekunder
+
+- **Tabell** = samling av items (rader).
+- **Item** = JSON-objekt med felter.
+- **Partition key** = obligatorisk primærnøkkel. DynamoDB hasher den for å plassere item på en fysisk partisjon.
+- **Sort key** (valgfri) = sekundærnøkkel. Sammen med partition key er det unik nøkkel.
+- Ikke noe skjema for andre felter — du kan ha forskjellige felter på forskjellige items i samme tabell.
+
+For oss: enkleste mulig start = én tabell per "ting", med bare partition key.
+
+### 1.2 Design
+
+**Tabell 1: `Middager`** (master over alle middager du kan velge mellom)
+
+| Felt | Type | Eksempel |
+|------|------|----------|
+| `middag_id` (PK) | String | `m_001` |
+| `navn` | String | `Linsegryte med bakte søtpoteter` |
+| `kategori` | String | `vegetar` / `fisk` / `kjøtt` / `pasta` |
+| `tid_minutter` | Number | 35 |
+| `ingredienser` | List of Map | `[{"navn":"røde linser","mengde":2,"enhet":"dl"}, ...]` |
+| `instruksjon` | String | `Skjær søtpoteter i terninger...` |
+| `kilde` | String | `database` / `web` |
+| `sist_brukt` | String (ISO date) | `2026-04-12` |
+
+**Tabell 2: `Ukesmenyer`** (historikk + aktive valgsesjoner)
+
+| Felt | Type | Eksempel |
+|------|------|----------|
+| `uke_id` (PK) | String | `2026-W22` |
+| `status` | String | `aktiv` / `ferdig` |
+| `opprettet` | String (ISO) | `2026-05-31T09:00:00Z` |
+| `forslag` | List of String | `["m_001","m_007",...]` (10 middag-id-er) |
+| `valgte` | List of String | `["m_001","m_023",...]` (max 7) |
+| `forkastet` | List of String | `["m_007"]` |
+| `handleliste` | List of Map | (genereres når 7 valgte) |
+
+### 1.3 Opprett `Middager`-tabellen
+
+I AWS-konsollen:
+
+1. Søk **DynamoDB** → **Tables** → **Create table**.
+2. **Table name:** `Middager`
+3. **Partition key:** `middag_id` (String)
+4. Sort key: la stå tom.
+5. Settings: **Default settings** (on-demand billing — du betaler per request, perfekt for POC).
+6. **Create table**.
+
+Gjenta for `Ukesmenyer` med partition key `uke_id`.
+
+### 1.4 Seed med dine egne middager
+
+Lag en fil lokalt `seed_middager.json` med 20-30 middager du faktisk lager. Eksempelformat:
+
+```json
+{
+  "middag_id": "m_001",
+  "navn": "Linsegryte med bakte søtpoteter",
+  "kategori": "vegetar",
+  "tid_minutter": 40,
+  "ingredienser": [
+    {"navn": "røde linser", "mengde": 2, "enhet": "dl"},
+    {"navn": "søtpotet", "mengde": 2, "enhet": "stk"},
+    {"navn": "løk", "mengde": 1, "enhet": "stk"},
+    {"navn": "hvitløksfedd", "mengde": 3, "enhet": "stk"},
+    {"navn": "knust tomat", "mengde": 1, "enhet": "boks"},
+    {"navn": "spisskummen", "mengde": 1, "enhet": "ts"},
+    {"navn": "olivenolje", "mengde": 2, "enhet": "ss"}
+  ],
+  "instruksjon": "Stek løk og hvitløk i olje. Tilsett krydder, deretter linser og tomater. La putre 25 min. Bak søtpotet i terninger 25 min på 220°C.",
+  "kilde": "database",
+  "sist_brukt": "2026-01-15"
+}
+```
+
+Lagre alle middagene som JSON-lines (én per linje) eller som en array. Her er en CLI-snutt for å legge inn én og én via CLI:
+
+```bash
+aws dynamodb put-item \
+  --table-name Middager \
+  --item file://middag_001.json
+```
+
+> **Snarvei:** Skriv en liten Python-snutt som leser en JSON-array og loop'er `put_item`. Vi kan lage denne sammen om du vil.
+
+Etter seed, sjekk i konsollen: DynamoDB → Tables → Middager → **Explore table items**. Du skal se alle middagene.
+
+### 1.5 Sjekkliste
+
+- [ ] Tabellene `Middager` og `Ukesmenyer` finnes
+- [ ] Minst 15 middager er lagt inn (jo flere jo bedre)
+- [ ] Du kan se items i "Explore table items"
+
+---
+
+## Fase 2: Første Lambda — `generer-forslag`
+
+**Mål:** En Lambda som leser fra DynamoDB, plukker 10 middager (ekskluderer nylig brukte), og returnerer dem som JSON. Kjøres manuelt fra konsollen.
+
+### 2.1 Lambda-konsept i 30 sekunder
+
+- Du laster opp en funksjon (Python/Node/etc).
+- AWS kjører den når noe trigger den (manuelt test, HTTP-kall, scheduler, melding fra en kø, ...).
+- Du betaler kun for kjøretid og antall kall.
+- Funksjonen kjører i en stateless container — du har ikke en "server" å logge inn på.
+
+Analogt med Power Automate: en flow med én "manual trigger" og én "compose"-handling. Bare at du skriver Python.
+
+### 2.2 Opprett IAM-rolle for Lambdaen
+
+En Lambda trenger en rolle som sier hvilke AWS-tjenester den får snakke med.
+
+1. **IAM** → **Roles** → **Create role**.
+2. Trusted entity: **AWS service** → **Lambda** → Next.
+3. Add permissions: søk og hak av:
+   - `AWSLambdaBasicExecutionRole` (gir logging til CloudWatch)
+   - `AmazonDynamoDBReadOnlyAccess` (les fra DynamoDB)
+4. Role name: `lambda-menyplanlegger-rolle`.
+5. Create role.
+
+> **Senere:** Vi strammer dette inn til kun de spesifikke tabellene. For POC er det greit å bruke `ReadOnlyAccess` mens vi lærer.
+
+### 2.3 Opprett Lambda-funksjonen
+
+1. Søk **Lambda** → **Create function**.
+2. **Author from scratch**.
+3. **Function name:** `generer-forslag`
+4. **Runtime:** Python 3.12
+5. **Architecture:** `arm64` (litt billigere)
+6. **Execution role:** Use an existing role → `lambda-menyplanlegger-rolle`.
+7. **Create function**.
+
+### 2.4 Skriv koden
+
+I Lambda-konsollen, fanen **Code** → erstatt innholdet i `lambda_function.py` med:
+
+```python
+import json
+import os
+import random
+from datetime import datetime, timedelta, timezone
+import boto3
+
+dynamodb = boto3.resource('dynamodb')
+middager_tbl = dynamodb.Table('Middager')
+ukesmenyer_tbl = dynamodb.Table('Ukesmenyer')
+
+# Hvor mange uker tilbake vi unngår middager fra
+EKSKLUDERINGSVINDU_UKER = 4
+ANTALL_FORSLAG = 10
+
+
+def hent_alle_middager():
+    """Scan henter alt — OK for små tabeller (< 1000 items)."""
+    response = middager_tbl.scan()
+    return response.get('Items', [])
+
+
+def hent_nylig_brukte_middag_ids():
+    """Plukker ut middag_id-er som er brukt i ukesmenyer siste N uker."""
+    grense = datetime.now(timezone.utc) - timedelta(weeks=EKSKLUDERINGSVINDU_UKER)
+    
+    response = ukesmenyer_tbl.scan(
+        FilterExpression='opprettet >= :grense AND #s = :ferdig',
+        ExpressionAttributeNames={'#s': 'status'},
+        ExpressionAttributeValues={
+            ':grense': grense.isoformat(),
+            ':ferdig': 'ferdig',
+        }
+    )
+    
+    brukte = set()
+    for uke in response.get('Items', []):
+        for mid in uke.get('valgte', []):
+            brukte.add(mid)
+    return brukte
+
+
+def velg_tilfeldige(middager, eksluder_ids, n):
+    """Plukker n tilfeldige som ikke er i eksluder_ids."""
+    kandidater = [m for m in middager if m['middag_id'] not in eksluder_ids]
+    if len(kandidater) < n:
+        # Hvis vi har for få etter eksklusjon, ta fra hele utvalget
+        kandidater = middager
+    return random.sample(kandidater, min(n, len(kandidater)))
+
+
+def lambda_handler(event, context):
+    middager = hent_alle_middager()
+    eksluder = hent_nylig_brukte_middag_ids()
+    forslag = velg_tilfeldige(middager, eksluder, ANTALL_FORSLAG)
+    
+    return {
+        'statusCode': 200,
+        'body': json.dumps({
+            'antall': len(forslag),
+            'forslag': [
+                {
+                    'middag_id': m['middag_id'],
+                    'navn': m['navn'],
+                    'kategori': m.get('kategori', ''),
+                    'tid_minutter': int(m.get('tid_minutter', 0)),
+                }
+                for m in forslag
+            ]
+        }, ensure_ascii=False)
+    }
+```
+
+Klikk **Deploy** (oransje knapp).
+
+### 2.5 Test funksjonen
+
+1. Fanen **Test** → **Create new event**.
+2. Event name: `test`
+3. Event JSON: la stå `{}`.
+4. **Save** → **Test**.
+
+Du skal få noe sånt i resultatet:
+
+```json
+{
+  "statusCode": 200,
+  "body": "{\"antall\": 10, \"forslag\": [{\"middag_id\": \"m_007\", \"navn\": \"...\"}, ...]}"
+}
+```
+
+**Hvis du får feil:**
+
+- `AccessDenied` på DynamoDB → rollen mangler tilgang, gå tilbake til 2.2.
+- `ResourceNotFoundException` → tabellnavn er feil eller du er i feil region.
+- `ValidationException` på scan → typisk feil på ExpressionAttributeValues; sjekk at `opprettet`-feltet ditt er ISO-string, ikke noe annet format.
+
+### 2.6 Sjekk loggene
+
+CloudWatch → **Log groups** → `/aws/lambda/generer-forslag` → siste log stream. Her ser du print-output og errors. Dette er din "Run history".
+
+### 2.7 Sjekkliste
+
+- [ ] Lambda finnes og er deployed
+- [ ] Test-event returnerer 10 middager
+- [ ] Loggene dukker opp i CloudWatch
+- [ ] Eksklusjonen funker (test ved å manuelt lage en `Ukesmenyer`-item med status `ferdig`, og se at de middagene ikke kommer i forslaget)
+
+---
+
+## Fase 3: API Gateway (neste runde)
+
+Eksponere Lambdaen som et HTTP-endepunkt slik at webappen kan kalle den.
+
+Tema vi dekker:
+- Forskjell på HTTP API og REST API (vi bruker HTTP API — enklere og billigere)
+- CORS-oppsett
+- Hvordan API-en autoriserer kall (for POC: åpen, men med "secret" uke_id i URL)
+- Stages og deployment
+- Testing med `curl`
+
+---
+
+## Fase 4: Webapp på S3 (neste runde)
+
+Statisk HTML/JS som viser de 10 forslagene og lar deg velge eller bytte.
+
+Tema:
+- S3 bucket-konfig for statisk hosting
+- Enkel single-page-app uten build-step (vanilla JS eller Alpine.js)
+- Hvordan webappen henter sesjons-ID fra URL og kaller API-et
+- Optional: CloudFront foran S3 for HTTPS og custom domene
+
+---
+
+## Fase 5: Velg/roter + handleliste med Bedrock (neste runde)
+
+- Nye Lambdas: `velg-middag`, `roter-middag`, `lag-handleliste`
+- DynamoDB-oppdateringer (`UpdateExpression`-syntaks)
+- Bedrock-kall: bruk Claude Haiku til å aggregere ingredienser ("2 løk" + "1 løk" + "1/2 løk" → "3.5 løk"), normalisere enheter (dl/ss/ts), og gruppere logisk for innkjøp (grønnsaker, meieri, ...)
+
+---
+
+## Fase 6: Scheduler + Email (neste runde)
+
+- EventBridge Schedule (cron søndag 09:00 norsk tid → husk UTC)
+- SES: verifiser email-adresse, kom ut av sandbox eller send kun til verifiserte adresser
+- Email-template med lenke til ukens sesjon
+
+---
+
+## Fase 7: Agentisk websøk + Oda-eksport (neste runde)
+
+To valg for agentisk søk:
+1. **Bedrock Agents** (managed, mer "magisk" men mindre kontroll)
+2. **Egen agent-loop i Lambda** med Tavily/Brave Search API + Claude Sonnet (mer kontroll, mer kode)
+
+For Oda: realistisk en strukturert handleliste som du kopierer manuelt. Vi vurderer om Oda har "import" eller om vi må droppe automatisk integrasjon.
+
+---
+
+## Generelle tips og fallgruver
+
+### Logging er din venn
+
+Sett `print(...)` i Lambda-koden mens du utvikler. Alt går til CloudWatch. Når noe ikke funker, gå dit FØR du gjør noe annet.
+
+### Regioner
+
+Sjekk alltid hvilken region du er i øverst til høyre. En tabell i `eu-central-1` finnes ikke i `eu-north-1`.
+
+### IAM-feil er den vanligste blokkeringen
+
+90% av "hvorfor virker ikke dette" på AWS er at en rolle eller policy mangler en tillatelse. Feilmeldingen er som regel veldig presis — les den nøye, den sier ofte hvilken `Action` på hvilket `Resource` som manglet.
+
+### On-demand vs Provisioned
+
+For POC: alltid **on-demand** for DynamoDB. Du betaler kun per request. Provisioned kapasitet er for steady-state produksjon.
+
+### Slett ting du ikke bruker
+
+S3-buckets, Lambda-funksjoner, DynamoDB-tabeller — har du sluttet å eksperimentere med dem, slett dem. AWS' free tier er sjenerøs men ikke uendelig, og noe (som dataoverføring) belastes uansett.
+
+### Bruk navnekonvensjon
+
+Alt vi bygger her bør hete noe med `menyplanlegger-` eller `meny-` foran, slik at du lett finner og rydder opp senere.
+
+---
+
+## Når du er klar for neste fase
+
+Si fra her i chatten — vi tar Fase 3 (API Gateway) når Fase 0-2 funker. Det blir lettere når du har konkrete spørsmål fra det du faktisk har gjort.
+
+Lykke til 👨‍🍳
